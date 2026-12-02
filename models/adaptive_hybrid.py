@@ -1,11 +1,29 @@
 """
-Adaptive Hybrid System - Overlap-Based Switching
-Uses bounding box overlap ratio to detect congestion
+Adaptive Hybrid System
+
+Switches between YOLOv8 (detection) and CSRNet (density estimation) using
+two heuristics computed from the frame:
+
+  1. Average YOLO bounding-box size relative to the image
+  2. Canny edge density (a rough texture proxy for crowd density)
+
+All thresholds below are hand-chosen heuristics and have not yet been
+validated on a labelled benchmark.
 """
 
-import config
 import cv2
 import numpy as np
+
+# ---------------------------------------------------------------------------
+# Decision thresholds (heuristic)
+# ---------------------------------------------------------------------------
+YOLO_COUNT_SPLIT = 20          # detection count used to separate cases A and B
+BOX_RATIO_MIN = 0.02           # Case A: avg box area / image area
+EDGE_RATIO_UNDERCOUNT = 0.08   # Case B: dense texture but few detections
+EDGE_RATIO_AMBIGUOUS = 0.12    # Case C: very textured scene, run CSRNet anyway
+
+CANNY_LOW = 100
+CANNY_HIGH = 200
 
 
 class AdaptiveHybrid:
@@ -14,14 +32,16 @@ class AdaptiveHybrid:
         self.yolo = yolo_counter
         self.csrnet = csrnet_counter
 
-        # Overlap threshold (tune between 0.15 – 0.35)
-        self.overlap_threshold = 0.25
-
         print("✓ Adaptive Hybrid Initialized")
-        print(f"CSRNet activates when overlap ratio > {self.overlap_threshold}")
+        print(
+            f"CSRNet activates on edge density > {EDGE_RATIO_UNDERCOUNT} "
+            f"(fewer than {YOLO_COUNT_SPLIT} detections) "
+            f"or > {EDGE_RATIO_AMBIGUOUS}"
+        )
 
     # ---------------------------------------------------------
     def predict_basic_hybrid(self, image):
+        """Run both models and return the mean of their counts (baseline)."""
 
         yolo_result = self.yolo.predict(image, return_boxes=True)
         csrnet_result = self.csrnet.predict(image, return_density_map=True)
@@ -35,116 +55,82 @@ class AdaptiveHybrid:
             "boxes": yolo_result.get("boxes", []),
             "density_map": csrnet_result.get("density_map"),
             "fps": min(yolo_result["fps"], csrnet_result["fps"]),
-            "decision_reason": "Both models executed"
+            "decision_reason": "Both models executed",
         }
 
     # ---------------------------------------------------------
+    def _yolo_result(self, yolo_result):
+        """Package a YOLO-only result."""
+        return {
+            "count": yolo_result["count"],
+            "active_model": "yolo",
+            "fps": yolo_result["fps"],
+            "boxes": yolo_result["boxes"],
+            "density_map": None,
+            "mode": "adaptive",
+        }
 
+    def _csrnet_result(self, image, boxes):
+        """Run CSRNet and package its result (YOLO boxes kept for display)."""
+        csr_result = self.csrnet.predict(image, return_density_map=True)
+        return {
+            "count": csr_result["count"],
+            "active_model": "csrnet",
+            "fps": csr_result["fps"],
+            "boxes": boxes,
+            "density_map": csr_result.get("density_map"),
+            "mode": "adaptive",
+        }
+
+    # ---------------------------------------------------------
     def predict_adaptive(self, image):
+        """
+        Always run YOLO first, then decide whether CSRNet is needed.
 
-    # Step 1 — Run YOLO
+        Rules, evaluated in order:
+          A: many detections with reasonably large boxes  -> YOLO
+          B: few detections but a highly textured scene   -> CSRNet
+          C: very textured scene (ambiguous)              -> CSRNet
+          default                                         -> YOLO
+
+        Note: a detection count of exactly YOLO_COUNT_SPLIT falls through
+        rules A and B (A uses ">", B uses "<").
+        """
+
+        # Step 1 - run YOLO
         yolo_result = self.yolo.predict(image, return_boxes=True)
-        yolo_count = yolo_result['count']
-        boxes = yolo_result['boxes']
+        yolo_count = yolo_result["count"]
+        boxes = yolo_result["boxes"]
 
         image_area = image.shape[0] * image.shape[1]
 
-        # -------------------------------------------------
-        # Signal 1: Average bounding box size
-        # -------------------------------------------------
+        # Signal 1: average bounding-box size relative to the image
         avg_area = 0
         if boxes:
-            areas = [(x2-x1)*(y2-y1) for (x1,y1,x2,y2) in boxes]
+            areas = [(x2 - x1) * (y2 - y1) for (x1, y1, x2, y2) in boxes]
             avg_area = sum(areas) / len(areas)
 
         box_density_ratio = avg_area / image_area if image_area > 0 else 0
 
-        # -------------------------------------------------
-        # Signal 2: Edge density (crowd texture detector)
-        # -------------------------------------------------
+        # Signal 2: edge density (texture proxy, affected by backgrounds)
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        edges = cv2.Canny(gray, 100, 200)
-        edge_ratio = np.sum(edges > 0) / image_area
+        edges = cv2.Canny(gray, CANNY_LOW, CANNY_HIGH)
+        edge_ratio = np.sum(edges > 0) / image_area if image_area > 0 else 0
 
-        # -------------------------------------------------
-        # Decision Logic
-        # -------------------------------------------------
+        # Case A: many detections with reasonably large boxes -> trust YOLO
+        if yolo_count > YOLO_COUNT_SPLIT and box_density_ratio > BOX_RATIO_MIN:
+            return self._yolo_result(yolo_result)
 
-        # Case A: Clearly sparse
-        if yolo_count > 20 and box_density_ratio > 0.02:
-            return {
-                'count': yolo_count,
-                'active_model': 'yolo',
-                'fps': yolo_result['fps'],
-                'boxes': boxes,
-                'density_map': None,
-                'mode': 'adaptive'
-            }
+        # Case B: few detections but dense texture -> possible undercount
+        if yolo_count < YOLO_COUNT_SPLIT and edge_ratio > EDGE_RATIO_UNDERCOUNT:
+            return self._csrnet_result(image, boxes)
 
-        # Case B: Suspicious undercount (dense texture but few detections)
-        if yolo_count < 20 and edge_ratio > 0.08:
-            csr_result = self.csrnet.predict(image, return_density_map=True)
+        # Case C: very textured scene, ambiguous -> run CSRNet
+        if edge_ratio > EDGE_RATIO_AMBIGUOUS:
+            return self._csrnet_result(image, boxes)
 
-            return {
-                'count': csr_result['count'],
-                'active_model': 'csrnet',
-                'fps': csr_result['fps'],
-                'boxes': boxes,
-                'density_map': csr_result.get('density_map'),
-                'mode': 'adaptive'
-            }
-
-        # Case C: Medium ambiguous → run CSR for safety
-        if edge_ratio > 0.12:
-            csr_result = self.csrnet.predict(image, return_density_map=True)
-
-            return {
-                'count': csr_result['count'],
-                'active_model': 'csrnet',
-                'fps': csr_result['fps'],
-                'boxes': boxes,
-                'density_map': csr_result.get('density_map'),
-                'mode': 'adaptive'
-            }
-
-        # Default fallback → YOLO
-        return {
-            'count': yolo_count,
-            'active_model': 'yolo',
-            'fps': yolo_result['fps'],
-            'boxes': boxes,
-            'density_map': None,
-            'mode': 'adaptive'
-        }
-    # ---------------------------------------------------------
-    def _compute_overlap_ratio(self, boxes):
-
-        if len(boxes) < 2:
-            return 0.0
-
-        total_overlap = 0
-        total_area = 0
-
-        for i in range(len(boxes)):
-            x1, y1, x2, y2 = boxes[i]
-            area_i = (x2 - x1) * (y2 - y1)
-            total_area += area_i
-
-            for j in range(i + 1, len(boxes)):
-                xa1, ya1, xa2, ya2 = boxes[j]
-
-                inter_x1 = max(x1, xa1)
-                inter_y1 = max(y1, ya1)
-                inter_x2 = min(x2, xa2)
-                inter_y2 = min(y2, ya2)
-
-                if inter_x2 > inter_x1 and inter_y2 > inter_y1:
-                    total_overlap += (inter_x2 - inter_x1) * (inter_y2 - inter_y1)
-
-        if total_area == 0:
-            return 0.0
-
-        return total_overlap / total_area
+        # Default: YOLO
+        return self._yolo_result(yolo_result)
 
 
 def create_adaptive_hybrid(yolo_counter, csrnet_counter):
